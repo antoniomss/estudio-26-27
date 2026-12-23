@@ -771,6 +771,7 @@ let syncConfig = { token: "", repo: DEFAULT_SYNC_REPO, pagesUrl: "", fileSha: ""
 let syncPushTimer = null;
 let lastSyncPullAt = 0;
 let syncBusy = false;
+let lastSyncError = "";
 
 function loadState() {
   try {
@@ -1674,12 +1675,24 @@ function toggleTokenVis() {
   const inp = document.getElementById("syncTokenInput");
   inp.type = inp.type === "password" ? "text" : "password";
 }
-function ghHeaders(token) {
-  return {
+function ghHeaders(token, hasJsonBody) {
+  const h = {
     "Authorization": `Bearer ${token}`,
-    "Accept": "application/vnd.github+json",
-    "Content-Type": "application/json"
+    "Accept": "application/vnd.github+json"
   };
+  if (hasJsonBody) h["Content-Type"] = "application/json";
+  return h;
+}
+async function extractGhError(resp) {
+  let msg = "";
+  try {
+    const j = await resp.json();
+    if (j && j.message) msg = String(j.message);
+  } catch (e) {}
+  if (resp.status === 401) return `HTTP 401 (${msg || "Bad credentials"}) — Token inválido o caducado.`;
+  if (resp.status === 403) return `HTTP 403 (${msg || "Forbidden"}) — Falta permiso "Contents: Read and write" en el repositorio (o usa un Token clásico con scope repo).`;
+  if (resp.status === 404) return `HTTP 404 (${msg || "Not Found"}) — El token no tiene acceso a ${syncConfig.repo} (revisa que se creó en la cuenta antoniomss y selecciona el repo apuntes-ual-26-27).`;
+  return `HTTP ${resp.status}${msg ? ": " + msg : ""}`;
 }
 async function connectSync() {
   const token = document.getElementById("syncTokenInput").value.trim();
@@ -1696,6 +1709,7 @@ async function connectSync() {
   syncConfig.token = token;
   syncConfig.repo = repo;
   syncConfig.fileSha = "";
+  lastSyncError = "";
   if (pagesUrl) syncConfig.pagesUrl = pagesUrl;
   saveSyncConfig();
   const ok = await syncPull(false);
@@ -1704,7 +1718,7 @@ async function connectSync() {
     setSyncUiState("ok", `✅ Conectado a ${repo} · Progreso y 80 apuntes listos.`);
     showToast("☁️ Conectado: progreso sincronizado y apuntes disponibles.");
   } else {
-    setSyncUiState("err", `❌ No se pudo acceder a ${repo}. Revisa que el token tenga permiso de lectura/escritura en el repositorio.`);
+    setSyncUiState("err", `❌ ${lastSyncError || ("No se pudo acceder a " + repo)}`);
   }
 }
 async function syncPull(forceOverwrite) {
@@ -1716,16 +1730,23 @@ async function syncPull(forceOverwrite) {
   try {
     const resp = await fetch(`https://api.github.com/repos/${syncConfig.repo}/contents/${PROGRESS_FILE}`, {
       method: "GET",
-      headers: ghHeaders(syncConfig.token),
+      headers: ghHeaders(syncConfig.token, false),
       cache: "no-store"
     });
     if (resp.status === 404) {
+      const err404 = await extractGhError(resp);
+      const repoResp = await fetch(`https://api.github.com/repos/${syncConfig.repo}`, {
+        method: "GET",
+        headers: ghHeaders(syncConfig.token, false),
+        cache: "no-store"
+      });
+      if (!repoResp.ok) throw new Error(err404);
       syncConfig.fileSha = "";
       saveSyncConfig();
       syncBusy = false;
       return await syncPush(true, false, 0);
     }
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    if (!resp.ok) throw new Error(await extractGhError(resp));
     const data = await resp.json();
     syncConfig.fileSha = data.sha || "";
     const rawJson = data.content ? b64ToUtf8(data.content) : "";
@@ -1748,6 +1769,7 @@ async function syncPull(forceOverwrite) {
       refreshAll();
       syncConfig.lastSyncAt = Date.now();
       saveSyncConfig();
+      lastSyncError = "";
       syncBusy = false;
       setSyncUiState("ok");
       if (forceOverwrite) showToast("⬇️ Progreso descargado desde la nube.");
@@ -1758,14 +1780,16 @@ async function syncPull(forceOverwrite) {
     } else {
       syncConfig.lastSyncAt = Date.now();
       saveSyncConfig();
+      lastSyncError = "";
       syncBusy = false;
       setSyncUiState("ok");
       return true;
     }
   } catch (e) {
     syncBusy = false;
+    lastSyncError = e.message || String(e);
     const isOff = typeof navigator !== "undefined" && navigator.onLine === false;
-    setSyncUiState(isOff ? "offline" : "err", isOff ? "📡 Sin conexión. Usando datos locales." : `❌ Error al descargar (${e.message}).`);
+    setSyncUiState(isOff ? "offline" : "err", isOff ? "📡 Sin conexión. Usando datos locales." : `❌ Error al descargar: ${lastSyncError}`);
     return false;
   }
 }
@@ -1790,13 +1814,13 @@ async function syncPush(immediate, showOkToast, retryCount) {
     if (syncConfig.fileSha) bodyObj.sha = syncConfig.fileSha;
     const resp = await fetch(`https://api.github.com/repos/${syncConfig.repo}/contents/${PROGRESS_FILE}`, {
       method: "PUT",
-      headers: ghHeaders(syncConfig.token),
+      headers: ghHeaders(syncConfig.token, true),
       body: JSON.stringify(bodyObj)
     });
     if ((resp.status === 409 || resp.status === 422) && (retryCount || 0) < 1) {
       const gResp = await fetch(`https://api.github.com/repos/${syncConfig.repo}/contents/${PROGRESS_FILE}`, {
         method: "GET",
-        headers: ghHeaders(syncConfig.token),
+        headers: ghHeaders(syncConfig.token, false),
         cache: "no-store"
       });
       if (gResp.ok) {
@@ -1807,19 +1831,21 @@ async function syncPush(immediate, showOkToast, retryCount) {
         return await syncPush(true, showOkToast, (retryCount || 0) + 1);
       }
     }
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    if (!resp.ok) throw new Error(await extractGhError(resp));
     const data = await resp.json();
     if (data && data.content && data.content.sha) syncConfig.fileSha = data.content.sha;
     syncConfig.lastSyncAt = Date.now();
     saveSyncConfig();
+    lastSyncError = "";
     syncBusy = false;
     setSyncUiState("ok");
     if (showOkToast) showToast("⬆️ Progreso subido a la nube.");
     return true;
   } catch (e) {
     syncBusy = false;
+    lastSyncError = e.message || String(e);
     const isOff = typeof navigator !== "undefined" && navigator.onLine === false;
-    setSyncUiState(isOff ? "offline" : "err", isOff ? "📡 Sin conexión. Se subirá al volver online." : `❌ Error al subir (${e.message}).`);
+    setSyncUiState(isOff ? "offline" : "err", isOff ? "📡 Sin conexión. Se subirá al volver online." : `❌ Error al subir: ${lastSyncError}`);
     return false;
   }
 }
